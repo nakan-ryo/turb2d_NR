@@ -11,6 +11,13 @@ turb2d.egg-info/
 
 turb2d/__pycache__/
 
-nrun*
+/venv/
+__pycache__/
+*.so
+/results/
 
-turb/
+.pytest_cache/
+.vscode/
+batch_log/
+*.grid
+*.pyc

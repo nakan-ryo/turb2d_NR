@@ -1,35 +1,34 @@
 import numpy as np
-import csv
 
 """
 Empirical functions for calculating models of sediment dynamics
 """
 
 
-def get_ew(U, Ch, R, g, ewc, umin=0.01, out=None):
-    """ calculate entrainment coefficient of ambient water to a turbidity
-        current layer
+def get_ew(U, Ch, R, g, umin=0.01, out=None):
+    """calculate entrainment coefficient of ambient water to a turbidity
+    current layer
 
-        Parameters
-        ----------
-        U : ndarray, float
-           Flow velocities of a turbidity current.
-        Ch : ndarray, float
-           Flow height times sediment concentration of a turbidity current.
-        R : float
-           Submerged specific density of sediment
-        g : float
-           gravity acceleration
-        umin: float
-           minimum threshold value of velocity to calculate water entrainment
+    Parameters
+    ----------
+    U : ndarray, float
+       Flow velocities of a turbidity current.
+    Ch : ndarray, float
+       Flow height times sediment concentration of a turbidity current.
+    R : float
+       Submerged specific density of sediment
+    g : float
+       gravity acceleration
+    umin: float
+       minimum threshold value of velocity to calculate water entrainment
 
-        out : ndarray
-           Outputs
+    out : ndarray
+       Outputs
 
-        Returns
-        ---------
-        e_w : ndarray, float
-           Entrainment coefficient of ambient water
+    Returns
+    ---------
+    e_w : ndarray, float
+       Entrainment coefficient of ambient water
 
     """
     if out is None:
@@ -38,13 +37,10 @@ def get_ew(U, Ch, R, g, ewc, umin=0.01, out=None):
     Ri = np.zeros(U.shape)
     flowing = np.where(U > umin)
     Ri[flowing] = R * g * Ch[flowing] / U[flowing] ** 2
-    out = (0.075 / np.sqrt(1 + 718.0 * Ri**2.4)) * ewc # Def
-    # out = (0.075 / (1 + 718.0 * Ri**3.4)**0.33) * ewc # Traer et al. (2012)
-    # out = 0.075 / np.sqrt(1 + 718.0 * Ri ** 2.4) # Parker et al. (1987)
-    # out = 0.075 / (1 + 718.0 * Ri ** 0.72)**1.5 # Traer et al. (2015) ew3
-    # out = 0.00153 / (1e-10 + 0.0204 * Ri) # Fukushima et al. (1985)
+    out[:] = 0.075 / np.sqrt(1 + 718.0 * Ri**2.4)  # Parker et al. (1987)
 
     return out
+
 
 def get_det_rate(ws, Ch_i, h, det_factor=1.0, out=None):
     """Calculate rate of detrainment caused by sediment
@@ -74,6 +70,7 @@ def get_det_rate(ws, Ch_i, h, det_factor=1.0, out=None):
     e_d : ndarray, float
        Detrainment coefficient of water (positive when
        fluid exits the flow)
+
     """
 
     if out is None:
@@ -106,325 +103,132 @@ def get_ws(R, g, Ds, nu):
     return ws
 
 
-def get_es(R, g, Ds, nu, u_star, U, h, Fr, ew, bed_active_layer, r0, p_coef, camax, function="GP1991field", out=None):
-    """ Calculate entrainment rate of basal sediment to suspension using
-        empirical functions proposed by Garcia and Parker (1991),
-        van Rijn (1984), or Dorrell (2018)
+# Names of the empirical functions available in get_es()
+ES_FUNCTIONS = ("GP1991field", "GP1991exp", "deleeuw25", "dorrell18", "van_rijn84")
 
-        Parameters
-        --------------
-        R : float
-            submerged specific density of sediment (~1.65 for quartz particle)
-        g : float
-            gravity acceleration
-        Ds : float
-            grain size
-        nu : float
-            kinematic viscosity of water
-        u_star : ndarray
-            flow shear velocity
-        Fr : ndarray
-            froude number
-        function : string, optional
-            Name of emprical function to be used.
 
-            'GP1991exp' is a function of Garcia and Parker (1991)
-             in original form. This is suitable for experimental scale.
+# Presets reproduce the coefficients at the original call sites.
+GP_PRESETS = {
+    "GP1991field": dict(p_coef=0.1, piecewise_rp=True),
+    "GP1991exp": dict(piecewise_rp=True),
+    "Traer2012": dict(alpha=0.68, beta=2.8),
+    "NRv2": dict(beta=2.8, z_threshold=5.),
+    "NRv4": dict(a=7.7e-5, beta=1.5, z_threshold=5.),
+    "generalized_gp": {},
+}
+AVAILABLE_ES = ES_FUNCTIONS + ("Traer2012", "NRv2", "NRv4", "generalized_gp", "Fukuda2023")
 
-            'GP1991field' is Garcia and Parker (1991)'s function with
-            a coefficient (0.1) to limit the entrainment rate. This is suitable
-            for the natural scale.
 
-        out : ndarray
-            Outputs (entrainment rate of basal sediment)
+def entrainment_options(function, overrides=None):
+    if function not in AVAILABLE_ES:
+        raise ValueError(f"Unknown sediment entrainment function {function!r}. Choose from {AVAILABLE_ES}.")
+    if function in GP_PRESETS:
+        opts = dict(a=1.3e-7, alpha=.6, beta=5., camax=.3, p_coef=1.,
+                    z_threshold=0., piecewise_rp=False)
+        opts.update(GP_PRESETS[function])
+    elif function == "Fukuda2023":
+        opts = dict(p_coef=1.)
+    else:
+        opts = {}
+    if overrides is not None:
+        if not isinstance(overrides, dict) or overrides.keys() - opts.keys():
+            raise ValueError(f"Invalid parameters for {function}. Allowed: {list(opts)}")
+        opts.update(overrides)
+    for key, value in opts.items():
+        if key == "piecewise_rp":
+            if not isinstance(value, bool):
+                raise ValueError("piecewise_rp must be boolean")
+        elif (isinstance(value, bool) or not isinstance(value, (float, int)) or
+              not np.isfinite(value) or value < 0 or
+              (value == 0 and key not in ("p_coef", "z_threshold"))):
+            raise ValueError(f"Invalid sediment entrainment parameter {key}")
+    return opts
 
-        Returns
-        ---------------
-        out : ndarray
-            dimensionless entrainment rate of basal sediment into
-            suspension
 
+def get_es(R, g, Ds, nu, u_star, function="GP1991field", out=None, *,
+           depth=None, speed=None, ew=0., r0=1.5, parameters=None, 
+           dorrell_epsilon=None, van_rijn_exchange_fraction=0.10):
+    """Dimensionless grain-by-node entrainment, before active-layer weighting.
+
+    The upward flux is bed_fraction * clear_water_ws * Es [m/s].
+    Ds is in metres and u_star is the near-bed shear velocity [m/s].
+    The new closures require positive wet-node depth [m]. deleeuw25 also
+    needs depth-mean speed [m/s] and treats model shear as skin shear.
+    dorrell_epsilon defaults to the published single/mixed-size fit.
+    van_rijn_exchange_fraction is z/h for the reference concentration.
     """
+    opts = entrainment_options(function, parameters)
+    Ds = np.asarray(Ds, dtype=float).reshape(-1, 1)
+    u_star = np.atleast_1d(np.asarray(u_star, dtype=float))
     if out is None:
-        out = np.zeros([len(Ds), len(u_star)])
+        out = np.empty((len(Ds), len(u_star)))
+    if function in GP_PRESETS:
+        ws = get_ws(R, g, Ds, nu)
+        rp = np.sqrt(R*g*Ds)*Ds/nu
+        factor = rp**opts["alpha"]
+        if opts["piecewise_rp"]:
+            factor = np.where(rp > 2.36, factor, 0.586*rp**1.23)
+        z = (u_star/ws)*factor
+        power = np.where(z > opts["z_threshold"], z, 0.)**opts["beta"]
+        a = opts["a"]
+        out[:] = opts["p_coef"]*a*power / (1 + (a/opts["camax"])*power)
+        return out
 
-    if function == "GP1991field":
-        _gp1991(R, g, Ds, nu, u_star, p=p_coef, alpha = 0.6, beta=5.0, out=out)
-    if function == "GP1991exp":
-        _gp1991(R, g, Ds, nu, u_star, p=1.0, alpha = 0.6, beta=5.0, out=out)
-    if function == "Traer2012":
-        _gp1991(R, g, Ds, nu, u_star, p=p_coef, alpha = 0.68, beta=2.8, out=out)
-    if function== 'wright_and_parker(2004)':
-        _wright_and_parker(R, g, Ds, nu, u_star, sigma=0.52, slope_inside=2.4*10**-5, out=out) #slope_inside=2.4*10**-5
-    if function == "Leeuw2020P3":
-        _l2020p3(R, g, Ds, nu, u_star, Fr, out=out)
-    if function == "Leeuw2020P2":
-        _l2020p2(R, g, Ds, nu, u_star, Fr, out=out)
-    if function == "Leeuw2020P1":
-        _l2020p1(R, g, Ds, nu, u_star, out=out)
-    if function == "NRv1":
-        _NRv1(R, g, Ds, nu, u_star, p=p_coef, beta=3.0, out=out)
-    if function == "NRv2":
-        _NRv2(R, g, Ds, nu, u_star, bed_active_layer, p=p_coef, beta=2.8, camax=camax, a=1.3*10**-7, alpha_2=0.678, out=out)
-    if function == "NRv3":
-        _NRv2(R, g, Ds, nu, u_star, p=p_coef, beta=3.0, camax=camax, out=out)
-    if function == "NRv4":
-        _NRv2(R, g, Ds, nu, u_star, bed_active_layer, p=p_coef, beta=1.5, camax=camax, a=7.7e-05,  alpha_2=0.6, out=out)
-    if function == "Fukuda2023":    
-        _fukuda_etal_2023(u_star, U, g, R, h, Ds, nu, r0, ew, p=p_coef, out=out)
-    return out
-
-def _NRv1(R, g, Ds, nu, u_star, p, beta=3.0, out=None):
-
-    if out is None:
-        out = np.zeros([len(Ds), u_star.shape])
-
-    # basic parameters
+    if depth is None:
+        raise ValueError(f"{function} requires wet-node depth in metres.")
+    depth = np.asarray(depth, dtype=float)
+    if np.any(~np.isfinite(depth) | (depth <= 0)):
+        raise ValueError(f"{function} requires positive, finite wet-node depths.")
     ws = get_ws(R, g, Ds, nu)
+    if function == "Fukuda2023":
+        if speed is None:
+            raise ValueError("Fukuda2023 requires depth-mean speed")
+        u = np.abs(np.asarray(speed, dtype=float))
+        ew = np.asarray(ew, dtype=float)
+        if not np.isfinite(u).all() or not np.isfinite(ew).all() or np.any(ew < 0):
+            raise ValueError("Invalid speed or entrainment coefficient")
+        power = (u_star**2*u + ew*u**3/2) / (g*R*depth*(ws + ew*u/2))
+        out[:] = r0*opts["p_coef"]*.011*power**.49
+        return out
+    if function == "deleeuw25":
+        if speed is None:
+            raise ValueError("deleeuw25 requires depth-mean speed in m/s.")
+        # de Leeuw et al. (2020), Eq. 25 at z/h=0.10: ordinary Froude number.
+        froude = np.asarray(speed) / np.sqrt(g * depth)
+        out[:] = 4.74e-4 * (u_star / ws)**1.77 * froude**1.18
+        return out
 
-    # calculate subordinate parameters
-    Rp = np.sqrt(R * g * Ds) * Ds / nu
-    sus_index = u_star / ws
-    D50 = np.sum(bed_active_layer*Ds, axis=0) #1.2e-4
-    D50_phi = -np.log2(D50*1000)
-    Ds_phi = -np.log2(Ds*1000)
-    sigma = np.sqrt(np.sum(bed_active_layer * (Ds_phi - D50_phi) ** 2, axis=0)) #1.0
-    kshi = 1-0.288*sigma
-    a = 1.3 * 10**-7
-    print("Ds",Ds)
-    print("D50",D50)
-    print("sigma",sigma)
-    # coefficients for calculation
-    alpha_1=[]
-    alpha_2=[]
-    for i in Rp:
-        if i >= 2.36:
-            alpha_1=np.append(alpha_1, [1.0])
-            alpha_2=np.append(alpha_2, [0.6])
-        elif 1 <= i < 2.36:
-            alpha_1=np.append(alpha_1, [0.586])
-            alpha_2=np.append(alpha_2, [1.23])
-        else:
-            alpha_1=np.append(alpha_1, [0.43])
-            alpha_2=np.append(alpha_2, [1.16])
-    alpha_1 = alpha_1.reshape(len(Ds),1)
-    alpha_2 = alpha_2.reshape(len(Ds),1)
+    dstar = Ds * (R * g / nu**2)**(1.0 / 3.0)
+    theta_c = 0.30 / (1 + 1.2 * dstar) + 0.055 * (-np.expm1(-0.020 * dstar))
+    critical_shear2 = theta_c * R * g * Ds
+    excess = np.maximum(u_star**2 - critical_shear2, 0.0)
+    if function == "dorrell18":
+        # Eq. 6 is dimensional. get_es returns flux normalized by clear-water ws.
+        if dorrell_epsilon is None:
+            dorrell_epsilon = 4.90 if len(Ds) == 1 else 13.2
+        if not np.isfinite(dorrell_epsilon) or dorrell_epsilon < 0:
+            raise ValueError("dorrell_epsilon must be finite and nonnegative.")
+        out[:] = dorrell_epsilon * excess**1.5 / (R * g * depth * ws)
+        return out
 
-    # alpha_1=1
-    # alpha_2=0.6
-
-    # calculate entrainment rate
-    Z = kshi * alpha_1 * sus_index * Rp ** alpha_2
-    out[:, :] = p * a * Z ** beta / (1 + (a / 0.3) * Z ** beta) * (Ds/D50)**0.2
-
+    # van Rijn (1984), Part II, Eq. 38. Use a/h=0.01 (plane bed).
+    # Transfer the equilibrium concentration to z/h with a clear-water Rouse
+    # profile; at the original reference level the transfer factor is one.
+    z = van_rijn_exchange_fraction
+    if not 0.01 <= z < 1:
+        raise ValueError("van_rijn_exchange_fraction must be in [0.01, 1).")
+    stage = excess / critical_shear2
+    out[:] = 0.015 * (Ds / (0.01 * depth)) * stage**1.5 / dstar**0.3
+    if z > 0.01:
+        moving = u_star > 0
+        geometry = ((1.0 - z) / z) / 99.0
+        out[:, moving] *= geometry**(ws / (0.40 * u_star[moving]))
     return out
 
-def _NRv2(R, g, Ds, nu, u_star, bed_active_layer, p, beta=2.8, camax=0.3, a=7.7e-05, alpha_2=0.6, out=None):
 
-    if out is None:
-        out = np.zeros([len(Ds), u_star.shape])
+def _gp1991(R, g, Ds, nu, u_star, p=1.0, out=None):
+    return get_es(R, g, Ds, nu, u_star, "GP1991exp", out, parameters={"p_coef": p})
 
-    # basic parameters
-    ws = get_ws(R, g, Ds, nu)
-
-    # calculate subordinate parameters
-    Rp = np.sqrt(R * g * Ds) * Ds / nu
-    sus_index = u_star / ws
-    D50 = np.sum(bed_active_layer*Ds, axis=0) #1.2e-4
-    D50_phi = -np.log2(D50*1000)
-    Ds_phi = -np.log2(Ds*1000)
-    sigma = np.sqrt(np.sum(bed_active_layer * (Ds_phi - D50_phi) ** 2, axis=0)) #1.0
-    kshi = 1 -0.288 * sigma
-    # a = 1.3 * 10**-7 #7*10**-6 #
-    # a = 7.7e-05
-
-    # coefficients for calculation
-    alpha_1 = 1
-    # alpha_2 = 0.6 #0.678 #
-
-    # calculate entrainment rate
-    # Z = alpha_1 * sus_index * Rp ** alpha_2 * kshi
-    Z = alpha_1 * sus_index * Rp ** alpha_2
-    Z[Z <= 5] = 0
-    out[:, :] = p * a * Z ** beta / (1 + (a / camax) * Z ** beta) #* (Ds/D50)**0.2
-
-    return out
-
-def _gp1991(R, g, Ds, nu, u_star, p, alpha = 0.6, beta=5.0, out=None):
-    """ Calculate entrainment rate of basal sediment to suspension
-        Based on Garcia and Parker (1991)
-
-        Parameters
-        --------------
-        u_star : ndarray
-            flow shear velocity
-        out : ndarray
-            Outputs (entrainment rate of basal sediment)
-
-        Returns
-        ---------------
-        out : ndarray
-            dimensionless entrainment rate of basal sediment into
-            suspension
-    """
-
-    if out is None:
-        out = np.zeros([len(Ds), u_star.shape])
-
-    # basic parameters
-    ws = get_ws(R, g, Ds, nu)
-
-    # calculate subordinate parameters
-    Rp = np.sqrt(R * g * Ds) * Ds / nu
-    sus_index = u_star / ws
-
-    # coefficients for calculation
-    a = 1.3 * 10**-7
-
-    # calculate entrainment rate
-    Z = sus_index * Rp**alpha
-    out[:, :] = p * a * Z**beta / (1 + (a / 0.3) * Z**beta)
-
-    # with np.errstate(invalid='ignore', divide='ignore'):
-    #     out_res = np.block([np.max(out, axis=1), np.sum(out, axis=1)/np.count_nonzero(out, axis=1),
-    #                         np.max(u_star), np.sum(u_star)/np.count_nonzero(u_star)])
-    # with open('/mnt/d/turb2d/es_trear2012.csv', 'a') as f:
-    #     writer = csv.writer(f)
-    #     writer.writerow(out_res)
-
-    return out
-
-def _fukuda_etal_2023(u_star, U, g, R, h, Ds, nu, r0, ew, p, out=None):
-    """Calculate sediment entrainment rate based on fukuda et al. (2023).
-    First, depth-averaged concentration is calculated. 
-    Sediment entrainment rate (basal sediment concentration) is calculated using cb = r0*C.
-    """
-
-    if out is None:
-        out = np.zeros([len(Ds), u_star.shape])
-
-    ws = get_ws(R, g, Ds, nu)
-
-    # P_f = u_star**2*(np.abs(U))
-    # N_f = g*R*h*ws
-    # flow_power = P_f/N_f
-
-    P_th = u_star**2*(np.abs(U)) + (ew*np.abs(U)**3)/2
-    N_th = g*R*h*(ws + ew*np.abs(U)/2)
-    flow_power = P_th/N_th
-    # phi = (5.6*10**(-3))*flow_power**(0.36)
-    phi = p*(1.1*10**(-2))*flow_power**(0.49)
-
-    out[:, :] = r0*phi
-
-    return out
-
-def _wright_and_parker(R, g, Ds, nu, u_star, sigma, slope_inside, out=None):
-
-    if out is None:
-        out = np.zeros((len(Ds), len(u_star)))
-
-    ws = get_ws(R, g, Ds, nu)
-    a = 7.8 * 10**-7
-    me = 0.07
-    Rp = np.sqrt(R * g * Ds) * Ds / nu
-    kshi = 1-0.288*sigma
-    Ds50 = np.median(Ds)
-    sus_index = u_star / ws
-
-    alpha_1=[]
-    alpha_2=[]
-    for i in Rp:
-        if i > 2.36:
-            alpha_1=np.append(alpha_1, [1.0])
-            alpha_2=np.append(alpha_2, [0.6])
-        elif i <= 2.36:
-            alpha_1=np.append(alpha_1, [0.586])
-            alpha_2=np.append(alpha_2, [1.23])
-    alpha_1 = alpha_1.reshape(len(Ds),1)
-    alpha_2 = alpha_2.reshape(len(Ds),1)
-
-    # ks = 6.0 * Ds50
-    # Hsk = ((8.1**6 * g**3 * slope_inside**3)/((u_star**2)**6 * ks))**1/4
-    # u_star_sk = np.sqrt(g*Hsk*slope_inside)
-
-    Z = alpha_1 * kshi * sus_index * Rp**alpha_2 * slope_inside**0.08 * (Ds/Ds50)**0.2
-    out[:, :] = me * a * Z**5 / (1 + (a / 0.3) * Z**5)
-    with np.errstate(invalid='ignore', divide='ignore'):
-        out_res = np.block([np.max(out, axis=1), np.sum(out, axis=1)/np.count_nonzero(out, axis=1),
-                            np.max(u_star), np.sum(u_star)/np.count_nonzero(u_star)])
-    with open('/mnt/d/turb2d/es_wright_and_parker.csv', 'a') as f:
-        writer = csv.writer(f)
-        writer.writerow(out_res)
-
-    return out
-
-# def _l2020p3(R, g, Ds, nu, u_star, Fr, out=None):
-#
-#     if out is None:
-#         out = np.zeros((len(Ds), len(u_star)))
-#
-#     ws = get_ws(R, g, Ds, nu)
-#     a = 1.30 * 10**-3
-#     e1, e2, e3 = 1.398, 1.576, -0.521
-#     Rep = np.sqrt(R * g * Ds) * Ds / nu
-#     sus_index = u_star / ws
-#
-#     with np.errstate(invalid='ignore', divide='ignore'):
-#         out[:, :] = a * sus_index**e1 * Fr**e2 * Rep**e3
-#         out[np.isnan(out)] = 0
-#         out_res = np.block([np.max(out, axis=1), np.sum(out, axis=1)/np.count_nonzero(out, axis=1),
-#                             np.max(u_star), np.sum(u_star)/np.count_nonzero(u_star), np.max(Fr), np.sum(Fr)/np.count_nonzero(Fr)])
-#
-#     with open('/mnt/d/turb2d/es_l2020p3.csv', 'a') as f:
-#         writer = csv.writer(f)
-#         writer.writerow(out_res)
-#
-#     return out
-#
-# def _l2020p2(R, g, Ds, nu, u_star, Fr, out=None):
-#
-#     if out is None:
-#         out = np.zeros((len(Ds), len(u_star)))
-#
-#     ws = get_ws(R, g, Ds, nu)
-#     a = 7.42 * 10**-4
-#     e1, e2 = 1.687, 1.823
-#     sus_index = u_star / ws
-#
-#     with np.errstate(invalid='ignore', divide='ignore'):
-#         out[:, :] = a * sus_index**e1 * Fr**e2
-#         out[np.isnan(out)] = 0
-#         out_res = np.block([np.max(out, axis=1), np.sum(out, axis=1)/np.count_nonzero(out, axis=1),
-#                             np.max(u_star), np.sum(u_star)/np.count_nonzero(u_star), np.max(Fr), np.sum(Fr)/np.count_nonzero(Fr)])
-#
-#     with open('/mnt/d/turb2d/es_l2020p2.csv', 'a') as f:
-#         writer = csv.writer(f)
-#         writer.writerow(out_res)
-#
-#     return out
-#
-# def _l2020p1(R, g, Ds, nu, u_star, out=None):
-#
-#     if out is None:
-#         out = np.zeros((len(Ds), len(u_star)))
-#
-#     ws = get_ws(R, g, Ds, nu)
-#     a = 3.70 * 10**-5
-#     e1 = 1.43
-#     sus_index = u_star / ws
-#
-#     with np.errstate(invalid='ignore', divide='ignore'):
-#         out[:, :] = a * sus_index**e1
-#         out[np.isnan(out)] = 0
-#         out_res = np.block([np.max(out, axis=1), np.sum(out, axis=1)/np.count_nonzero(out, axis=1),
-#                             np.max(u_star), np.sum(u_star)/np.count_nonzero(u_star)])
-#
-#     with open('/mnt/d/turb2d/es_l2020p1.csv', 'a') as f:
-#         writer = csv.writer(f)
-#         writer.writerow(out_res)
-#
-#     return out
 
 def get_bedload(u_star, Ds, R=1.65, g=9.81, function="MPM", out=None):
     """Get bedload discharge from empirical formulation
@@ -457,7 +261,7 @@ def get_bedload(u_star, Ds, R=1.65, g=9.81, function="MPM", out=None):
        ---------------
        out : ndarray
          1d array of sediment bedload discharge
-
+       
     """
 
     if out is None:
@@ -498,7 +302,7 @@ def _MPM(u_star, Ds, R=1.65, g=9.81, a=8.0, b=1.5, out=None):
 
        b: float, optional
           exponent used in the MPM-type equation
-
+          
        out: 1d ndarray
           Outputs (1d array of sediment bedload discharge)
 
@@ -506,11 +310,11 @@ def _MPM(u_star, Ds, R=1.65, g=9.81, a=8.0, b=1.5, out=None):
        ---------------
        out : ndarray
          1d array of sediment bedload discharge
-
+       
     """
 
     if out is None:
-        out = np.zeros([len(Ds), u_star.shape])
+        out = np.zeros([len(Ds), len(u_star)])
 
     tau_c = 0.047
 

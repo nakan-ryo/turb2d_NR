@@ -1,49 +1,68 @@
+# Physical and numerical parameters. Set the release type and duration in run_turb2d_script.py.
+# Use SI units, True or False, and two spaces per indentation level.
 flow:
-  h_init: 0.0
-  Ch_w: 10.0e-6 #1.0e-7 #
-  h_w: 1 #0.01
-  alpha: 0.4 #Courant
-  Cf: 0.004
-  g: 9.81
-  R: 1.65
-  lambda_p: 0.7 #0.4 #porosity
-  r0: 1.5 #1.5 # 0 is calculaed from Parker (1982)
-  nu: 1.763e-6 #1.5℃ saltwater　1.010e-6 #(20℃) 
-  kappa: 0.05 # to stabilize?
-  nu_a: 0.75 # to stabilize?
-  implicit_num: 100
-  implicit_threshold: 1.0e-8
-  C_init: 0.0
-  gamma: 0.35
-  la: 0.1 #can obtain from emprical formula (Parker 1982)
-  water_entrainment: True
-  water_detrainment: True
-  ewc: 1 #def=1
-  det_factor: 1.5 #3.05
-  suspension: True
-  bedload_transport: False
-  sed_entrainment_func: Fukuda2023 #NRv4 #Traer2012 #NRv1 # #GP1991field #GP1991exp #wright_and_parker(2004) #Leeuw2020P2 #
-  p_coef: 5
-  camax: 0.05 #def=0.3
-  no_erosion: False #True #
-  no_erosion_Ds: [] #[0,1]
-  dt_local_limit: 5.0
-  model: 3eq
-  salt: False
-  alpha_TKE: 0.1
-  karman: 0.4
-  duration: 0
+  # Physical properties and background
+  g: 9.81                    # Gravitational acceleration [m/s^2]
+  R: 1.65                    # Submerged specific gravity
+  nu: 1.763e-6               # Kinematic viscosity [m^2/s]
+  Cf: 0.002                  # Bed friction coefficient
+  h_init: 0.0                # Background flow thickness [m]
+  C_init: 0.0                # Background volume fraction
 
-grid:
-  length: 6000
-  width: 2000
-  spacing: 10
-  slope_outside: 0.2
-  slope_inside: 0.05
-  slope_basin: 0.05
-  slope_basin_break: 2000
-  canyon_basin_break: 2200
-  canyon_center: 1000
-  canyon_half_width: 100
-  canyon: canyon
-  noise: 0.0
+  # Numerical integration
+  Ch_w: 10.0e-6              # Wet threshold for concentration times thickness [m]
+  h_w: 0.1                   # Minimum wet thickness [m]
+  alpha: 0.4                 # Courant number
+  dt_local_limit: 5.0        # Upper bound on local time steps [s]
+  gamma: 0.35                # Front speed coefficient
+  kappa: 0.05                # Jameson filter coefficient
+  kappa_scalar: 0.05       # Thickness and suspended load by class. null inherits kappa.
+  negative_correction: coupled  # coupled / redistribute / legacy
+  nu_a: 0.75                 # Artificial viscosity coefficient
+  implicit_num: 100          # Maximum implicit iterations
+  implicit_threshold: 1.0e-8 # Convergence tolerance
+
+  # Ambient water exchange
+  water_entrainment: True    # Entrain ambient water
+  ewc: 1                     # Entrainment multiplier
+  water_detrainment: True    # Enable water detrainment
+  det_factor: 2.5            # Detrainment multiplier
+
+  # Sediment transport and bed properties
+  lambda_p: 0.3              # Bed porosity
+  r0: 1.5                    # Near-bed to depth-averaged concentration ratio
+  substrate_model: initial  # active / initial (corrected only)
+  active_layer_model: corrected  # corrected / legacy (old NR update)
+  la: 0.1                    # Active layer thickness [m]
+  suspension: True           # Exchange suspended sediment with the bed
+  bedload_transport: False   # Enable bedload transport
+  limit_bedload: False                   # Limit bedload to available active layer sediment
+  no_erosion: False          # Prevent net erosion summed over all classes
+  salt: False                # Treat the final class as a nonsettling tracer
+  sed_entrainment_func: NRv2 # NRv2 / NRv4 / Traer2012 / Fukuda2023 / generalized_gp
+                             # GP1991field / GP1991exp / deleeuw25 / dorrell18 / van_rijn84
+  p_coef: 1                  # Multiplier for NR, Traer2012, Fukuda2023 and generalized GP
+  camax: 0.07                # Saturation parameter for NRv2, NRv4 and generalized GP
+
+  # Turbulence
+  model: 3eq                 # 3eq / 4eq
+  alpha_TKE: 0.1             # Turbulence coefficient for 4eq
+  karman: 0.4                # Von Karman constant
+
+  # Numerical schemes
+  retain_dry: True         # Retain residual thickness and load in dry cells (always on for nr and conservative schemes)
+  terrain_barrier: True    # Block front propagation over impassable terrain steps
+  front_velocity_model: prescribed  # 4A / additive (legacy) / auto (wetdry_model)
+  wetdry_model: original                       # nr / original
+  scalar_transport: cip      # cip / conservative / muscl (experimental). Use conservative for projected-grid checks.
+  partial_wet_model: original  # original / fractional (experimental, requires CIP and terrain_barrier)
+  muscl_limiter: mc          # MUSCL only: mc / minmod / vanleer / superbee
+  jameson_reference_dt: 1.0 # Reference step [s]. null disables time scaling.
+
+# Entrainment overrides. The exponent alpha below is independent of flow.alpha.
+sediment_entrainment:
+  a: 1.3e-6
+  alpha: 0.6
+  beta: 2.8
+  z_threshold: 5.0
+  piecewise_rp: False

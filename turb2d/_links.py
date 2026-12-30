@@ -3,11 +3,7 @@ import numpy as np
 from landlab.core.utils import as_id_array
 from landlab.graph.structured_quad.structured_quad import StructuredQuadGraphTopology
 
-numpy_version = np.__version__
-if numpy_version >= '1.24.0':
-    dtype = np.int32  # NumPy 1.20以降では、`int`を推奨
-else:
-    dtype = np.int  # 古いバージョンでは`np.int32`が使用されることが多い
+
 def neighbors_at_link(shape, links):
     """Get neighbor links.
 
@@ -23,13 +19,10 @@ def neighbors_at_link(shape, links):
            [ 5,  7, -1,  1], [-1, -1,  4,  2],
            [-1, -1, -1,  3]])
     """
-    import _neighbors_at_link
-    # バージョン1.20以降かどうかをチェック
+    from . import _neighbors_at_link
 
-
-    # 配列を指定のdtypeで作成
-    links = np.asarray(links, dtype=dtype)
-    out = np.full((links.size, 4), -1, dtype=dtype)
+    links = np.asarray(links, dtype=np.int32)
+    out = np.full((links.size, 4), -1, dtype=np.int32)
     _neighbors_at_link.neighbors_at_link(links, shape, out)
     return out
 
@@ -503,7 +496,7 @@ def vertical_active_link_ids(shape, active_ids, bad_index_value=-1):
            -1, -1, -1, -1, -1])
     """
     number_of_vertical_links = (shape[0] - 1) * shape[1]
-    out = np.full(number_of_vertical_links, bad_index_value, dtype=dtype)
+    out = np.full(number_of_vertical_links, bad_index_value, dtype=int)
     vertical_ids = active_ids[np.where(is_vertical_link(shape, active_ids))]
 
     out[nth_vertical_link(shape, vertical_ids)] = vertical_ids

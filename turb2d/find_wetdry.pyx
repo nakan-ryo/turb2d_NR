@@ -15,52 +15,67 @@ def find_wet_grids(tc):
     node is wet. Flow depth and velocity at partial wet
     nodes are calculated by the YANG's model (YANG et al.,
     2016)
+
     Parameters
     --------------------------
     tc : TurbidityCurrent2D
         TurbidityCurrent2D object to be checked
+
     Values set in TurbidityCurrent2D object
     -------------------------
     wet_nodes : ndarray, int
         ndarray indicating wet nodes. Nodes showing flow height h
         value larger than the threshold(h_w) value are judged as
         wet grid
+
     wet_horizontal_links : ndarray, int
         ndarray indicating wet horizontal links. Links connected
         with two wet nodes are judged as wet links.
+
     wet_vertical_links : ndarray, int
         ndarray indicating wet horizontal links. Links connected
         with two wet nodes are judged as wet links.
+
     dry_nodes : ndarray, int
         ndarray indicating dry nodes. Nodes showing flow height
         below the threshold (h_w) value
+
     dry_links : ndarray, int
         ndarray indicating links that are not wet or partial wet
         condition.
+
     horizontally_partial_wet_nodes : ndarray, int
         ndarray indicating horizontally partial wet nodes. Nodes
         showing h value lower than the threshold(h_w) value but an
         horizontally upcurrent node is wet
+
     vertically_partial_wet_nodes : ndarray, int
         ndarray indicating horizontally partial wet nodes. Nodes
         showing h value lower than the threshold(h_w) value but an
         horizontally upcurrent node is wet
+
     horizontally_wettest_nodes : ndarray, int
         ndarray indicating wet nodes horizontally adjacent to
         partially wet nodes.
+
     vertically_wettest_nodes : ndarray, int
         ndarray indicating wet nodes vertically adjacent to
         partially wet nodes.
+
     partial_wet_horizontal_links : ndarray, int
         ndarray indicating partially wet horizontal links
+
     partial_wet_vertical_links : ndarray, int
         ndarray indicating partially wet horizontal links
+
     horizontal_direction_wettest : ndarray, float
         ndarray indicating direction of gradient (1.0 or -1.0) at
         partial wet horizontal links
+
     vertical_direction_wettest : ndarray, float
         ndarray indicating direction of gradient (1.0 or -1.0) at
         partial wet vertical links
+
     """
     #############################
     # Copy parameters from self #

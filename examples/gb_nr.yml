@@ -1,0 +1,39 @@
+# Grand Banks NR physics. Use with GB500 or GB1000.
+flow:
+  h_init: 0.0
+  Ch_w: 1.0e-05
+  h_w: 1
+  alpha: 0.4
+  Cf: 0.002
+  g: 9.81
+  R: 1.65
+  lambda_p: 0.3
+  r0: 1.5
+  nu: 1.763e-06
+  kappa: 0.05
+  nu_a: 0.75
+  implicit_num: 100
+  implicit_threshold: 1.0e-08
+  C_init: 0.0
+  gamma: 0.35
+  la: 0.1
+  water_entrainment: true
+  water_detrainment: true
+  ewc: 1
+  det_factor: 2.5
+  suspension: true
+  bedload_transport: false
+  sed_entrainment_func: NRv2
+  no_erosion: false
+  dt_local_limit: 5.0
+  model: 3eq
+  salt: false
+  alpha_TKE: 0.1
+  karman: 0.4
+  scalar_transport: cip
+  jameson_reference_dt: 1.0
+  wetdry_model: nr
+  eddy_viscosity_model: shear_velocity
+sediment_entrainment:
+  p_coef: 1
+  camax: 0.07

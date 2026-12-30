@@ -1,10 +1,9 @@
 """Utility functions for landlab grids
 """
+
 import numpy as np
 import xarray as xr
 import pathlib
-import csv
-
 from . import _links as links
 from .cip import cubic_interp_1d, rcubic_interp_1d, forester_filter, update_gradient
 
@@ -31,8 +30,6 @@ def set_up_neighbor_arrays(tc):
     ).copy()
     tc.link_east = neighbor_links[:, 0]
     tc.link_north = neighbor_links[:, 1]
-    # This is to fix a bug in links.neighbors_at_link
-    tc.link_north[tc.link_north == tc.grid.number_of_links] = -1
     tc.link_west = neighbor_links[:, 2]
     tc.link_south = neighbor_links[:, 3]
 
@@ -81,7 +78,7 @@ def set_up_neighbor_arrays(tc):
 
 def update_up_down_links_and_nodes(tc):
     """update location of upcurrent and downcurrent
-       nodes and links
+    nodes and links
     """
 
     find_horizontal_up_down_nodes(
@@ -128,8 +125,7 @@ def map_values(
     Cf_link=None,
     Cf_node=None,
 ):
-    """map parameters at nodes to links, and those at links to nodes
-    """
+    """map parameters at nodes to links, and those at links to nodes"""
     map_links_to_nodes(
         tc,
         u=u,
@@ -162,6 +158,13 @@ def map_values(
     )
 
 
+def _hermite_midpoint(f, gradient, left, right, spacing):
+    """Evaluate a two-endpoint cubic at its midpoint, bounded by the endpoints."""
+    lo, hi = f[left], f[right]
+    midpoint = 0.5 * (lo + hi) + spacing / 8.0 * (gradient[left] - gradient[right])
+    return np.clip(midpoint, np.minimum(lo, hi), np.maximum(lo, hi))
+
+
 def map_links_to_nodes(
     tc,
     u=None,
@@ -178,8 +181,7 @@ def map_links_to_nodes(
     Cf_node=None,
     Kh=None,
 ):
-    """map parameters at links to nodes
-    """
+    """map parameters at links to nodes"""
     dry_links = tc.dry_links
     dry_nodes = tc.dry_nodes
     wet_pwet_nodes = tc.wet_pwet_nodes
@@ -211,9 +213,9 @@ def map_links_to_nodes(
     if dudx is not None:
         dudx[dry_links] = 0
     if dudy is not None:
-        dvdy[dry_links] = 0
+        dudy[dry_links] = 0
     if dvdx is not None:
-        dudx[dry_links] = 0
+        dvdx[dry_links] = 0
     if dvdy is not None:
         dvdy[dry_links] = 0
     if Kh is not None:
@@ -243,21 +245,6 @@ def map_links_to_nodes(
     if (U is not None) and (u is not None) and (v is not None):
         U[wet_pwet_links] = np.sqrt(u[wet_pwet_links] ** 2 + v[wet_pwet_links] ** 2)
 
-    # map link values (u, v) to nodes
-    # cubic_interp_1d(u,
-    #                 dudx,
-    #                 wet_pwet_nodes,
-    #                 east_link_at_node,
-    #                 west_link_at_node,
-    #                 dx,
-    #                 out=u_node)
-    # cubic_interp_1d(v,
-    #                 dvdy,
-    #                 wet_pwet_nodes,
-    #                 north_link_at_node,
-    #                 south_link_at_node,
-    #                 dx,
-    #                 out=v_node)
     if (u is not None) and (u_node is not None):
         map_mean_of_links_to_node(
             u,
@@ -278,6 +265,21 @@ def map_links_to_nodes(
             west_link_at_node,
             out=v_node,
         )
+    if tc.midpoint_interpolation in ("velocity", "both"):
+        # Native u lives on horizontal links and v on vertical links. Keep
+        # the original mapping where the three-node stencil crosses a front.
+        wet = np.zeros(tc.grid.number_of_nodes, dtype=bool)
+        wet[tc.wet_nodes] = True
+        for values, derivative, out, minus, plus, left, right, spacing in (
+            (u, dudx, u_node, tc.node_west, tc.node_east,
+             tc.west_link_at_node, tc.east_link_at_node, tc.grid.dx),
+            (v, dvdy, v_node, tc.node_south, tc.node_north,
+             tc.south_link_at_node, tc.north_link_at_node, tc.grid.dy),
+        ):
+            if values is not None and derivative is not None and out is not None:
+                nodes = tc.wet_nodes
+                nodes = nodes[wet[minus[nodes]] & wet[plus[nodes]]]
+                out[nodes] = _hermite_midpoint(values, derivative, left[nodes], right[nodes], spacing)
     if (U is not None) and (U_node is not None):
         map_mean_of_links_to_node(
             U,
@@ -303,10 +305,18 @@ def map_links_to_nodes(
     # tc.grid.map_mean_of_links_to_node(u, out=u_node)
     # tc.grid.map_mean_of_links_to_node(v, out=v_node)
     # tc.grid.map_mean_of_links_to_node(U, out=U_node)
-    if (u_node is not None) and (u is not None):
-        u_node[tc.horizontally_partial_wet_nodes] = u[tc.partial_wet_horizontal_links]
-    if (v_node is not None) and (v is not None):
-        v_node[tc.vertically_partial_wet_nodes] = v[tc.partial_wet_vertical_links]
+    if tc.terrain_barrier:
+        # One nodal characteristic per axis, independent of face ordering.
+        for field, velocity, (nodes, links, unique, inverse, counts) in zip(
+                (u_node, v_node), (u, v), tc.front_maps):
+            if field is not None and velocity is not None:
+                field[nodes] = 0.
+                field[unique] = np.bincount(inverse, weights=velocity[links]) / counts
+    else:
+        if (u_node is not None) and (u is not None):
+            u_node[tc.horizontally_partial_wet_nodes] = u[tc.partial_wet_horizontal_links]
+        if (v_node is not None) and (v is not None):
+            v_node[tc.vertically_partial_wet_nodes] = v[tc.partial_wet_vertical_links]
 
     # update boundary conditions
     if (
@@ -316,7 +326,10 @@ def map_links_to_nodes(
         and (v_node is not None)
     ):
         tc.update_boundary_conditions(
-            u=u, v=v, u_node=u_node, v_node=v_node,
+            u=u,
+            v=v,
+            u_node=u_node,
+            v_node=v_node,
         )
 
 
@@ -358,8 +371,7 @@ def map_nodes_to_links(
     Ch_link_i=None,
     Ch_link=None,
 ):
-    """map parameters at nodes to links
-    """
+    """map parameters at nodes to links"""
 
     north_node_at_vertical_link = tc.north_node_at_vertical_link[
         tc.wet_pwet_vertical_links
@@ -375,18 +387,22 @@ def map_nodes_to_links(
     ]
     dx = tc.grid.dx
 
+    preserve = tc.retain_dry or tc.wetdry_model == "nr" or tc.scalar_transport in ("conservative", "muscl")
+    passes = 1 if tc.wetdry_model == "nr" else 10
+    east, west, north, south = tc._correction_neighbors()
     if (h is not None) and (h_link is not None):
         # remove negative values
         adjust_negative_values(
             h,
             tc.wet_pwet_nodes,
-            tc.node_east,
-            tc.node_west,
-            tc.node_north,
-            tc.node_south,
-            out_f=h,
+            east,
+            west,
+            north,
+            south,
+            out_f=h, loop=passes,
         )
-        h[tc.dry_nodes] = tc.h_init
+        if not preserve:
+            h[tc.dry_nodes] = tc.h_init
         map_mean_of_link_nodes_to_link(
             h,
             tc.wet_pwet_horizontal_links,
@@ -404,13 +420,14 @@ def map_nodes_to_links(
             adjust_negative_values(
                 Ch_i[i, :],
                 tc.wet_pwet_nodes,
-                tc.node_east,
-                tc.node_west,
-                tc.node_north,
-                tc.node_south,
-                out_f=Ch_i[i, :],
+                east,
+                west,
+                north,
+                south,
+                out_f=Ch_i[i, :], loop=passes,
             )
-            Ch_i[:, tc.dry_nodes] = tc.h_init * tc.C_init
+            if not preserve:
+                Ch_i[:, tc.dry_nodes] = tc.h_init * tc.C_init
             map_mean_of_link_nodes_to_link(
                 Ch_i[i, :],
                 tc.wet_pwet_horizontal_links,
@@ -421,51 +438,47 @@ def map_nodes_to_links(
                 west_node_at_horizontal_link,
                 out=Ch_link_i[i, :],
             )
-    if Ch_link is not None:
-        Ch_link = np.sum(Ch_link_i, axis=0)
 
     if dhdx is not None:
         dhdx[tc.dry_nodes] = 0
     if dhdy is not None:
         dhdy[tc.dry_nodes] = 0
     if Ch_i is not None:
-        Ch_i[:, tc.dry_nodes] = 0
+        if not preserve:
+            Ch_i[:, tc.dry_nodes] = 0
     if dChdx_i is not None:
         dChdx_i[:, tc.dry_nodes] = 0
     if dChdy_i is not None:
         dChdy_i[:, tc.dry_nodes] = 0
     if Ch is not None:
-        Ch[tc.dry_nodes] = 0
+        if not preserve:
+            Ch[tc.dry_nodes] = 0
 
-    # map node values (h, C, eta) to links
-    # rcubic_interp_1d(h,
-    #                  dhdx,
-    #                  tc.wet_pwet_horizontal_links,
-    #                  east_node_at_horizontal_link,
-    #                  west_node_at_horizontal_link,
-    #                  dx,
-    #                  out=h_link)
-    # rcubic_interp_1d(h,
-    #                  dhdy,
-    #                  tc.wet_pwet_vertical_links,
-    #                  north_node_at_vertical_link,
-    #                  south_node_at_vertical_link,
-    #                  dx,
-    #                  out=h_link)
-    # rcubic_interp_1d(Ch,
-    #                  dChdx,
-    #                  tc.wet_pwet_horizontal_links,
-    #                  east_node_at_horizontal_link,
-    #                  west_node_at_horizontal_link,
-    #                  dx,
-    #                  out=Ch_link)
-    # rcubic_interp_1d(Ch,
-    #                  dChdy,
-    #                  tc.wet_pwet_vertical_links,
-    #                  north_node_at_vertical_link,
-    #                  south_node_at_vertical_link,
-    #                  dx,
-    #                  out=Ch_link)
+    if tc.midpoint_interpolation in ("scalars", "both"):
+        for wet_links, gh, gq, spacing in (
+            (tc.wet_horizontal_links, dhdx, dChdx_i, tc.grid.dx),
+            (tc.wet_vertical_links, dhdy, dChdy_i, tc.grid.dy),
+        ):
+            ends = tc.grid.nodes_at_link[wet_links]
+            interior = (tc.grid.status_at_node[ends] == tc.grid.BC_NODE_IS_CORE).all(axis=1)
+            ids = wet_links[interior]
+            left, right = ends[interior].T
+            if h is not None and h_link is not None and gh is not None:
+                h_link[ids] = _hermite_midpoint(h, gh, left, right, spacing)
+            if Ch_i is not None and Ch_link_i is not None and gq is not None:
+                for q, slope, out in zip(Ch_i, gq, Ch_link_i):
+                    value = _hermite_midpoint(q, slope, left, right, spacing)
+                    if h is not None and h_link is not None:
+                        # Bound the implied concentration as well as h and hC.
+                        # Only fully wet endpoints enter this reconstruction.
+                        positive = (h[left] > 0) & (h[right] > 0)
+                        l, r = left[positive], right[positive]
+                        cl, cr = q[l] / h[l], q[r] / h[r]
+                        value[positive] = np.clip(
+                            value[positive], h_link[ids[positive]] * np.minimum(cl, cr),
+                            h_link[ids[positive]] * np.maximum(cl, cr),
+                        )
+                    out[ids] = value
 
     # update boundary conditions
     if (
@@ -479,6 +492,12 @@ def map_nodes_to_links(
             h=h, Ch_i=Ch_i, h_link=h_link, Ch_link_i=Ch_link_i, eta=eta
         )
 
+    # total volume of suspended sediment at links (after boundary conditions
+    # are applied to Ch_link_i). Write in place so that the caller's array
+    # is updated.
+    if (Ch_link is not None) and (Ch_link_i is not None):
+        Ch_link[:] = np.sum(Ch_link_i, axis=0)
+
 
 def map_mean_of_link_nodes_to_link(
     f,
@@ -489,11 +508,18 @@ def map_mean_of_link_nodes_to_link(
     east_node_at_horizontal_link,
     west_node_at_horizontal_link,
     out=None,
+    number_of_links=None,
 ):
-    """ map mean of parameters at nodes to link
+    """map mean of parameters at nodes to link
+
+    f holds values at nodes, so the size of the output (the number of
+    links) cannot be determined from it. Give either out or
+    number_of_links.
     """
     if out is None:
-        out = np.zeros(f.shape[0], dtype=np.int64)
+        if number_of_links is None:
+            raise ValueError("Either out or number_of_links must be given")
+        out = np.zeros(number_of_links, dtype=float)
 
     out[horizontal_link] = (
         f[east_node_at_horizontal_link] + f[west_node_at_horizontal_link]
@@ -507,7 +533,7 @@ def map_mean_of_link_nodes_to_link(
 
 def find_horizontal_up_down_nodes(tc, u, out_up=None, out_down=None):
     """Find indeces of nodes that locate
-       at horizontally upcurrent and downcurrent directions
+    at horizontally upcurrent and downcurrent directions
     """
     if out_up is None:
         out_up = np.empty(u.shape[0], dtype=np.int64)
@@ -525,7 +551,7 @@ def find_horizontal_up_down_nodes(tc, u, out_up=None, out_down=None):
 
 def find_vertical_up_down_nodes(tc, u, out_up=None, out_down=None):
     """Find indices of nodes that locate
-       at vertically upcurrent and downcurrent directions
+    at vertically upcurrent and downcurrent directions
     """
 
     if out_up is None:
@@ -544,24 +570,25 @@ def find_vertical_up_down_nodes(tc, u, out_up=None, out_down=None):
 
 def find_horizontal_up_down_links(tc, u, out_up=None, out_down=None):
     """Find indices of nodes that locate
-       at horizontally upcurrent and downcurrent directions
+    at horizontally upcurrent and downcurrent directions
     """
     if out_up is None:
-        out_up = np.zeros(u.shape[0], dtype=np.int)
+        out_up = np.zeros(u.shape[0], dtype=np.int64)
     if out_down is None:
-        out_down = np.zeros(u.shape[0], dtype=np.int)
+        out_down = np.zeros(u.shape[0], dtype=np.int64)
 
     out_up[:] = tc.link_west[:]
     out_down[:] = tc.link_east[:]
     negative_u_index = np.where(u < 0)[0]
     out_up[negative_u_index] = tc.link_east[negative_u_index]
     out_down[negative_u_index] = tc.link_west[negative_u_index]
+
     return out_up, out_down
 
 
 def find_vertical_up_down_links(tc, u, out_up=None, out_down=None):
     """Find indeces of nodes that locate
-       at vertically upcurrent and downcurrent directions
+    at vertically upcurrent and downcurrent directions
     """
 
     if out_up is None:
@@ -579,8 +606,7 @@ def find_vertical_up_down_links(tc, u, out_up=None, out_down=None):
 
 
 def find_boundary_links_nodes(tc):
-    """find and record boundary links and nodes
-    """
+    """find and record boundary links and nodes"""
     grid = tc.grid
 
     # Boundary Types
@@ -818,7 +844,14 @@ def find_boundary_links_nodes(tc):
 
 
 def adjust_negative_values(
-    f, core, east_id, west_id, north_id, south_id, out_f=None, loop=1,
+    f,
+    core,
+    east_id,
+    west_id,
+    north_id,
+    south_id,
+    out_f=None,
+    loop=10,
 ):
 
     if out_f is None:
@@ -852,31 +885,31 @@ def adjust_negative_values(
     counter = 0
     to_fix = core[out_f[core] < 0]
     while len(to_fix) > 0 and counter < loop:
-        counter += 1
         forester_filter(
             f_temp, to_fix, east_id, west_id, north_id, south_id, out_f=out_f
         )
         to_fix = core[out_f[core] < 0]
         f_temp[:] = out_f[:]
-        # print(counter, np.min(out_f))
-
-        # if np.min(out_f) < 0:  
-        #     a = np.min(out_f)
-        #     with open('/mnt/d/turb2d/filter_nu05.csv', 'a') as f:
-        #         writer = csv.writer(f)
-        #         writer.writerow([a])     
+        counter += 1
 
     if counter == loop:
-        # print("failed", np.min(out_f))
         out_f[out_f < 0] = 0
         # print("Forester filter failed to fix negative values")
 
-    # elif counter > 1:
-    #     print("counter:", counter)
-
-    #out_f[out_f < 0.0] = 0.0
-
     return out_f
+
+
+def _guess_at_location(grid, names):
+    """Guess the location ('node' or 'cell') where the fields `names` are
+    defined. Return None if `names` is None or if the location cannot be
+    determined.
+    """
+    if names is None:
+        return None
+    for at in ("node", "cell"):
+        if all(name in grid[at] for name in names):
+            return at
+    return None
 
 
 def write_netcdf(

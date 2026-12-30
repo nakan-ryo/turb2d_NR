@@ -1,0 +1,14 @@
+# Idealized terrain only. Physical parameters come from flow in config.yml.
+grid:
+  length: 6000
+  width: 2000
+  spacing: 10
+  slope_outside: 0.2
+  slope_inside: 0.05
+  slope_basin: 0.05
+  slope_basin_break: 2000
+  canyon_basin_break: 2200
+  canyon_center: 1000
+  canyon_half_width: 100
+  canyon: canyon
+  noise: 0.0

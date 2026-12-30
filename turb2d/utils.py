@@ -1,135 +1,20 @@
 """A module for TurbidityCurrent2D to produce a grid object from a geotiff
-   file or from scratch.
+file or from scratch.
 
-   codeauthor: : Hajime Naruse
+codeauthor: : Hajime Naruse
 """
 
-from landlab import RasterModelGrid
 import numpy as np
-from scipy.ndimage import median_filter, zoom
-from landlab import FieldError
 import rasterio
-import os
-import yaml
-import pandas as pd
-import shutil
-import re
-from shapely.geometry import Point
-from shapely.geometry.polygon import Polygon
+from rasterio.warp import reproject, Resampling
+from landlab import RasterModelGrid, FieldError
+from scipy.ndimage import median_filter
+from rasterio.crs import CRS
+from rasterio.transform import from_origin
+from rasterio.windows import Window, from_bounds
 
-def create_topography_from_geotiff(
-    bathymetry_filename, xlim=None, ylim=None, spacing=None, filter_size=[1, 1],
-    distribution_filename=None, setting_gs = [1.0, 0.4, 0.2]
-):
-    """create a landlab grid file from a geotiff file
-
-    Parameters
-    -----------------------
-    geotiff_filename: String
-       Name of a geotiff-format file to import.
-       DEM coordinates must be in a projected coordinate system (e.g. UTM).
-
-    xlim: list, optional
-       list [xmin, xmax] to specify x coordinates of a region of interest
-          in a geotiff file to import
-
-    ylim: list, optional
-       list [ymin, ymax] to specify y coordinates of a region of interest
-          in a geotiff file to import
-
-    spacing: float, optional
-       grid spacing.
-       Normally, the grid interval is automatically read from the geotif file,
-       so there is no need to specify this parameter. However, if you do
-       specify it, an interpolation process will be carried out to convert
-       the DEM data to match the specified value. This process can take a long
-       time.
-
-    filter_size: list, optional
-       [x, y] size of a window used in a median filter.
-         This filter is applied for smoothing DEM data.
-
-    Return
-    ------------------------
-    grid: RasterModelGrid
-       a landlab grid object to be used in TurbidityCurrent2D
-
-    """
-    def geotiff2grid(geotiff_filename):
-    # read a geotiff file into ndarray
-        with rasterio.open(geotiff_filename) as src:
-            grid_data = src.read(1)[::-1, :]
-            transform = src.transform
-            dx = transform[0]
-            dy = -transform[4]
-            # print("dxdy", dx, dy)
-
-        # print(topo_data.shape)
-        if (xlim is not None) and (ylim is not None):
-            # GeoTIFFの左上からの相対距離を求める（緯度経度差）
-            col_start = int((xlim[0] - src.bounds.left) / dx)
-            col_end = int((xlim[1] - src.bounds.left) / dx)
-            row_start = int((ylim[0] - src.bounds.bottom) / dy)
-            row_end = int((ylim[1] - src.bounds.bottom) / dy)
-
-            # インデックスを整数に変換してスライス
-            col_start, col_end = int(np.floor(col_start)), int(np.ceil(col_end))
-            row_start, row_end = int(np.floor(row_start)), int(np.ceil(row_end))
-
-            # スライスして範囲指定
-            grid_data = grid_data[row_start:row_end, col_start:col_end]
-
-        # Smoothing by median filter
-        grid_data = median_filter(grid_data, size=filter_size)
-        # print("y",row_start,row_end, "x",col_start,col_end)
-        return grid_data
-
-    topo_data = geotiff2grid(bathymetry_filename)
-    # # change grid size if the parameter spacing is specified
-    # if spacing is not None and spacing != dx:
-    #     zoom_factor = dx / spacing
-    #     topo_data = zoom(topo_data, zoom_factor)
-    #     dx = spacing
-
-    # grid = RasterModelGrid(
-    #     topo_data.shape, xy_spacing=[dx, dx], xy_of_lower_left=xy_of_lower_left
-    # )
-    grid = RasterModelGrid(topo_data.shape, xy_spacing=[spacing, spacing])
-    grid.add_zeros("flow__depth", at="node")
-    grid.add_zeros("topographic__elevation", at="node")
-    grid.add_zeros("flow__horizontal_velocity", at="link")
-    grid.add_zeros("flow__vertical_velocity", at="link")
-    grid.add_zeros("bed__thickness", at="node")
-    # grid.add_zeros("max__erosion", at="node")
-    grid.at_node["topographic__elevation"][grid.nodes] = topo_data
-    grid.add_zeros("flow__horizontal_velocity_at_node", at="node")
-    grid.add_zeros("flow__vertical_velocity_at_node", at="node")
-    grid.add_zeros("flow__sediment_concentration_total", at="node")
-
-    if distribution_filename:
-        dist_data = geotiff2grid(distribution_filename)
-        inverted_dist_data= 1 - dist_data
-
-        for i in range(len(setting_gs)):
-            if i == len(setting_gs)-1:
-                grid.at_node["bed__active_layer_fraction_{}".format(i)
-                             ] = dist_data *setting_gs[i] + inverted_dist_data
-            else:
-                grid.at_node["bed__active_layer_fraction_{}".format(i)
-                             ] = dist_data *setting_gs[i]
-    elif setting_gs != None:
-        for i in range(len(setting_gs)):
-            grid.at_node["bed__active_layer_fraction_{}".format(i)
-                            ] = topo_data * 0 + setting_gs[i]
-
-            # grid.add_ones(
-            #     "bed__active_layer_fraction_" + str(i),
-            #     at="node",
-            # ) * setting_gs[i]
-    return grid
 
 def create_topography(
-    config_file=None,
     length=8000,
     width=2000,
     spacing=20,
@@ -144,74 +29,59 @@ def create_topography(
     noise=0.01,
 ):
     """create an artificial topography where a turbidity current flow down
-       A slope and a flat basin plain are set in calculation domain, and a
-       parabola or v-shaped canyon is created in the slope.
+    A slope and a flat basn plain are set in calculation domain, and a
+    parabola or v-shaped canyon is created in the slope.
 
-       Parameters
-       ------------------
-        length: float, optional
-           length of calculation domain [m]
+    Parameters
+    ------------------
+     length: float, optional
+        length of calculation domain [m]
 
-        width: float, optional
-           width of calculation domain [m]
+     width: float, optional
+        width of calculation domain [m]
 
-        spacing: float, optional
-           grid spacing [m]
+     spacing: float, optional
+        grid spacing [m]
 
-        slope_outside: float, optional
-           topographic inclination in the region outside the canyon
+     slope_outside: float, optional
+        topographic inclination in the region outside the canyon
 
-        slope_inside: float, optional
-           topographic inclination in the region inside the thalweg of
-           the canyon
+     slope_inside: float, optional
+        topographic inclination in the region inside the thalweg of
+        the canyon
 
-        slope_basin: float, optional
-           topographic inclination of the basin plain
+     slope_basin: float, optional
+        topographic inclination of the basin plain
 
-        slope_basin_break: float, optional
-           location of slope-basin break
+     slope_basin_break: float, optional
+        location of slope-basin break
 
-        canyon_basin_break: float, optional
-           location of canyon-basin break. This value must be
-           larger than slope-basin break.
+     canyon_basin_break: float, optional
+        location of canyon-basin break. This value must be
+        larger than slope-basin break.
 
-        canyon_center: float, optional
-           location of center of the canyon
+     canyon_center: float, optional
+        location of center of the canyon
 
-        canyon_half_width: float, optional
-           half width of the canyon
+     canyon_half_width: float, optional
+        half width of the canyon
 
-        canyon: String, optional
-           Style of the canyon. 'parabola' or 'V' can be chosen.
+     canyon: String, optional
+        Style of the canyon. 'parabola' or 'V' can be chosen.
 
-        random: float, optional
-           Range of random noise to be added on generated topography
+     random: float, optional
+        Range of random noise to be added on generated topography
 
-        Return
-        -------------------------
-        grid: RasterModelGrid
-           a landlab grid object. Topographic elevation is stored as
-           grid.at_node['topographic__elevation']
+     Return
+     -------------------------
+     grid: RasterModelGrid
+        a landlab grid object. Topographic elevation is stored as
+        grid.at_node['topographic__elevation']
+
+
     """
-
-    if os.path.exists(config_file):
-        with open(config_file) as yml:
-            config = yaml.safe_load(yml)
-        length=config['grid']['length']
-        width=config['grid']['width']
-        spacing=config['grid']['spacing']
-        slope_outside=config['grid']['slope_outside']
-        slope_inside=config['grid']['slope_inside']
-        slope_basin=config['grid']['slope_basin']
-        slope_basin_break=config['grid']['slope_basin_break']
-        canyon_basin_break=config['grid']['canyon_basin_break']
-        canyon_center=config['grid']['canyon_center']
-        canyon_half_width=config['grid']['canyon_half_width']
-        canyon=config['grid']['canyon']
-        noise=config['grid']['noise']
     # making grid
     # size of calculation domain is 4 x 8 km with dx = 20 m
-
     lgrids = int(length / spacing)
     wgrids = int(width / spacing)
     grid = RasterModelGrid((lgrids, wgrids), xy_spacing=[spacing, spacing])
@@ -222,7 +92,6 @@ def create_topography(
     grid.add_zeros("flow__horizontal_velocity", at="link")
     grid.add_zeros("flow__vertical_velocity", at="link")
     grid.add_zeros("bed__thickness", at="node")
-    grid.add_zeros("max__erosion", at="node")
 
     # making topography
     # set the slope
@@ -259,37 +128,222 @@ def create_init_flow_region(
     initial_flow_concentration=0.02,
     initial_flow_thickness=200,
     initial_region_radius=200,
-    initial_region_center=[15000, 15000],
-    initial_region_shape="circle",
-    width = 200,
-    height=50,
-    azimuth=30,
-    velocity=1,
-    flow_azimuth=110,
-    xlim=None, ylim=None, height_factor=None
+    initial_region_center=(1000, 7000),
+    geotiff_init=None,
+    band_map=None,
+    fill_value=0.0,
 ):
-    """ making initial flow region in a grid, assuming lock-exchange type initiation
-         of a turbidity current. Plan-view morphology of a suspended cloud is a circle,
+    """Initialize a circular flow or load depth and concentration from a GeoTIFF.
 
-         Parameters
-         ----------------------
-         grid: RasterModelGrid
-            a landlab grid object
+    The default raster bands are 1 for depth and 2 for concentration. Pass
+    {"depth": 1, "concentration": [2, 3, ...]} to load multiple grain sizes in
+    model order. Missing data and uncovered nodes receive fill_value.
+    """
+    if geotiff_init is None:
+        inside = (
+            (grid.node_x - initial_region_center[0]) ** 2
+            + (grid.node_y - initial_region_center[1]) ** 2
+        ) < initial_region_radius**2
+        depth = np.where(inside, float(initial_flow_thickness), 0.0)
+        concentrations = [
+            np.where(inside, value, 0.0)
+            for value in np.asarray(initial_flow_concentration).ravel()
+        ]
+    else:
+        if band_map is None:
+            band_map = {"depth": 1, "concentration": [2]}
+        concentration_bands = list(band_map["concentration"])
+        if not concentration_bands:
+            raise ValueError("Specify at least one concentration band.")
+        bands = [band_map["depth"], *concentration_bands]
+        transform = from_origin(
+            grid.node_x.min() - grid.dx / 2,
+            grid.node_y.max() + grid.dy / 2,
+            grid.dx,
+            grid.dy,
+        )
+        with rasterio.open(geotiff_init) as src:
+            if any(band not in src.indexes for band in bands):
+                raise ValueError(f"Requested bands {bands} but available bands are {src.indexes}.")
+            grid_crs = getattr(grid, "_turb2d_raster_crs", None)
+            # For rasters without CRS metadata, use the same coordinate system
+            # on both sides so GDAL resamples without transforming coordinates.
+            src_crs = src.crs or grid_crs or CRS.from_epsg(3857)
+            arrays = []
+            for band in bands:
+                values = np.full(grid.shape, fill_value, dtype=float)
+                reproject(
+                    rasterio.band(src, band),
+                    values,
+                    dst_transform=transform,
+                    src_crs=src_crs,
+                    dst_crs=grid_crs or src_crs,
+                    dst_nodata=fill_value,
+                    resampling=Resampling.bilinear,
+                )
+                arrays.append(values[::-1].ravel())
+        depth, *concentrations = arrays
+        concentrations = [np.maximum(values, 0.0) for values in concentrations]
+        depth = np.maximum(depth, 0.0)
 
-         initial_flow_concentration: float, optional
-            initial flow concentration
+    total = np.sum(concentrations, axis=0) if concentrations else np.zeros(grid.number_of_nodes)
+    if geotiff_init is not None:
+        depth[total <= 0.0] = 0.0
 
-         initial_flow_thickness: float, optional
-            initial flow thickness
+    for name, values in (
+        ("flow__depth", depth),
+        ("flow__sediment_concentration_total", total),
+        ("flow__horizontal_velocity_at_node", 0.0),
+        ("flow__vertical_velocity_at_node", 0.0),
+    ):
+        grid.at_node[name] = np.broadcast_to(values, (grid.number_of_nodes,)).copy()
+    for name in ("flow__horizontal_velocity", "flow__vertical_velocity"):
+        grid.at_link[name] = np.zeros(grid.number_of_links)
+    for name in grid.at_node.keys():
+        if name.startswith("flow__sediment_concentration_") and name.rsplit("_", 1)[-1].isdigit():
+            grid.at_node[name][:] = 0.0
+    for i, values in enumerate(concentrations):
+        grid.at_node[f"flow__sediment_concentration_{i}"] = values
+        name = f"bed__sediment_volume_per_unit_area_{i}"
+        if geotiff_init is None or name not in grid.at_node:
+            grid.at_node[name] = np.zeros(grid.number_of_nodes)
 
-         initial_region_radius: float, optional
-            radius of initial flow region
 
-         initial_region_center: list, optional
-            [x, y] coordinates of center of initial flow region
+def create_topography_from_geotiff(
+    geotiff_filename,
+    xlim=None,
+    ylim=None,
+    spacing=None,
+    filter_size=(1, 1),
+    nodata_to_zero=True,
+    boundless=False,
+    *,
+    bounds_in_pixels=True,
+):
+    """Load a north-up DEM in projected coordinates into a Landlab raster grid.
+
+    xlim and ylim default to west/south-based half-open pixel ranges.
+    Set bounds_in_pixels=False to pass (minimum, maximum) map coordinates.
+    Nodes are placed at pixel centers. Specify spacing to resample to square
+    cells, and use boundless=True to fill areas outside the raster with zeros.
+    """
+    with rasterio.open(geotiff_filename) as src:
+        transform = src.transform
+        crs = src.crs
+        if transform.b or transform.d or transform.a <= 0 or transform.e >= 0:
+            raise ValueError("The DEM must use north-up pixels without rotation.")
+        if crs is not None and crs.is_geographic:
+            raise ValueError("Use a DEM in a projected coordinate system.")
+        full = Window(0, 0, src.width, src.height)
+        if bounds_in_pixels:
+            x_slice = slice(*xlim) if xlim is not None else slice(None)
+            y_slice = slice(*ylim) if ylim is not None else slice(None)
+            if boundless:
+                x_start = 0 if x_slice.start is None else x_slice.start
+                x_stop = src.width if x_slice.stop is None else x_slice.stop
+                y_start = 0 if y_slice.start is None else y_slice.start
+                y_stop = src.height if y_slice.stop is None else y_slice.stop
+            else:
+                x_start, x_stop, _ = x_slice.indices(src.width)
+                y_start, y_stop, _ = y_slice.indices(src.height)
+            xmin, ymin = transform * (x_start, src.height - y_start)
+            xmax, ymax = transform * (x_stop, src.height - y_stop)
+        else:
+            xmin, xmax = xlim if xlim is not None else (src.bounds.left, src.bounds.right)
+            ymin, ymax = ylim if ylim is not None else (src.bounds.bottom, src.bounds.top)
+        if xmin >= xmax or ymin >= ymax:
+            raise ValueError("Each crop minimum must be smaller than its maximum.")
+        window = from_bounds(xmin, ymin, xmax, ymax, transform).round_offsets().round_lengths()
+        if not boundless:
+            window = window.intersection(full)
+        data = src.read(1, window=window, masked=True, boundless=boundless)
+        transform = src.window_transform(window)
+        if nodata_to_zero:
+            data = data.filled(0)
+        else:
+            data = data.data
+
+    data = np.asarray(data, dtype=float)
+    if filter_size is not None:
+        data = median_filter(data, size=filter_size)
+    dx, dy = transform.a, -transform.e
+    if spacing is None:
+        if not np.isclose(dx, dy):
+            raise ValueError("Specify spacing to resample rectangular DEM pixels.")
+        spacing = dx
+    if not np.isfinite(spacing) or spacing <= 0:
+        raise ValueError("spacing must be positive and finite.")
+
+    rows, cols = data.shape
+    west, south = transform * (0, rows)
+    if spacing != dx or spacing != dy:
+        shape = (round(rows * dy / spacing), round(cols * dx / spacing))
+        if min(shape) < 2:
+            raise ValueError("The resampled DEM must contain at least two rows and columns.")
+        resampled = np.zeros(shape, dtype=float)
+        reproject(
+            data,
+            resampled,
+            src_transform=transform,
+            dst_transform=from_origin(west, south + shape[0] * spacing, spacing, spacing),
+            src_crs=crs or CRS.from_epsg(3857),
+            dst_crs=crs or CRS.from_epsg(3857),
+            resampling=Resampling.bilinear,
+        )
+        data = resampled
+    if min(data.shape) < 2:
+        raise ValueError("The DEM must contain at least two rows and columns.")
+
+    grid = RasterModelGrid(
+        data.shape,
+        xy_spacing=spacing,
+        xy_of_lower_left=(west + spacing / 2, south + spacing / 2),
+    )
+    grid._turb2d_raster_crs = crs
+    grid.add_field("topographic__elevation", data[::-1].ravel(), at="node")
+    for name in (
+        "flow__depth",
+        "bed__thickness",
+        "flow__horizontal_velocity_at_node",
+        "flow__vertical_velocity_at_node",
+    ):
+        grid.add_zeros(name, at="node")
+    grid.add_zeros("flow__horizontal_velocity", at="link")
+    grid.add_zeros("flow__vertical_velocity", at="link")
+    return grid
+
+
+def create_init_flow_region_surge(
+    grid,
+    initial_flow_concentration=0.02,
+    initial_flow_thickness=200,
+    initial_region_radius=200,
+    initial_region_center=[1000, 7000],
+    shallow_region_source=None,
+):
+    """making initial flow region in a grid, assuming lock-exchange type initiation
+    of a turbidity current. Plan-view morphology of a suspended cloud is a circle,
+
+    Parameters
+    ----------------------
+    grid: RasterModelGrid
+       a landlab grid object
+
+    initial_flow_concentration: float, optional
+       initial flow concentration
+
+    initial_flow_thickness: float, optional
+       initial flow thickness
+
+    initial_region_radius: float, optional
+       radius of initial flow region
+
+    initial_region_center: list, optional
+       [x, y] coordinates of center of initial flow region
     """
     # check number of grain size classes
-    if type(initial_flow_concentration) is float or type(initial_flow_concentration) is np.float64:
+    # (np.ndim() also accepts numpy scalars such as np.float64 and int values)
+    if np.ndim(initial_flow_concentration) == 0:
         initial_flow_concentration_i = np.array([initial_flow_concentration])
     else:
         initial_flow_concentration_i = np.array(initial_flow_concentration).reshape(
@@ -332,65 +386,35 @@ def create_init_flow_region(
     except FieldError:
         grid.at_link["flow__vertical_velocity"][:] = 0.0
 
-    # set initial flow region
-    print(initial_region_shape)
-
-    if initial_region_shape == "circle":
+    # check circular initial flow region (initial_flow_radius = float) or rectangular (initial_flow_radius = [x_half_length, y_half_length])
+    if np.ndim(initial_region_radius) == 0:
         initial_flow_region = (
             (grid.node_x - initial_region_center[0]) ** 2
             + (grid.node_y - initial_region_center[1]) ** 2
-        ) < initial_region_radius ** 2
-        grid.at_node["flow__depth"][initial_flow_region] = initial_flow_thickness
-
-    elif initial_region_shape == "rectangle":
-        corners = get_rotated_rectangle_corners(
-            initial_region_center,
-            width,
-            height,
-            azimuth
-        )
-        polygon = Polygon(corners)
-        x_coords = grid.node_x
-        y_coords = grid.node_y
-        node_coordinates = np.column_stack((x_coords, y_coords))
-        initial_flow_region = np.array(
-            [polygon.contains(Point(point)) for point in node_coordinates]
-        )
-        grid.at_node["flow__depth"][initial_flow_region] = initial_flow_thickness
-
+        ) < initial_region_radius**2
     else:
-        with rasterio.open(initial_region_shape) as src:
-            grid_data = src.read(1)[::-1, :]
-            transform = src.transform
-            dx = transform[0]
-            dy = -transform[4]
-            # print("dxdy", dx, dy)
+        initial_flow_region = (
+            (grid.node_x - initial_region_center[0]) ** 2
+            < initial_region_radius[0] ** 2
+        ) & (
+            (grid.node_y - initial_region_center[1]) ** 2
+            < initial_region_radius[1] ** 2
+        )
 
-        # print(topo_data.shape)
-        if (xlim is not None) and (ylim is not None):
-            # GeoTIFFの左上からの相対距離を求める（緯度経度差）
-            col_start = int((xlim[0] - src.bounds.left) / dx)
-            col_end = int((xlim[1] - src.bounds.left) / dx)
-            row_start = int((ylim[0] - src.bounds.bottom) / dy)
-            row_end = int((ylim[1] - src.bounds.bottom) / dy)
+    if shallow_region_source is not None:
+        initial_flow_region = (
+            grid.at_node["topographic__elevation"] > shallow_region_source
+        ) & (grid.at_node["topographic__elevation"] < 0)
 
-            # インデックスを整数に変換してスライス
-            col_start, col_end = int(np.floor(col_start)), int(np.ceil(col_end))
-            row_start, row_end = int(np.floor(row_start)), int(np.ceil(row_end))
-
-            # スライスして範囲指定
-            grid_data = grid_data[row_start:row_end, col_start:col_end]
-
-        initial_flow_region = (grid_data.flatten() >= 1)
-
-        # Smoothing by median filter
-        # grid_data = median_filter(grid_data, size=filter_size)
-
-        initial_flow_thickness = np.where(grid_data < 1, 0, grid_data).flatten() * height_factor
-        # initial_flow_thickness = initial_flow_thickness*0 + 10
-        print((sum(initial_flow_thickness)/1000)*(111*(dx+dy)/2)**2, "km^3")
-        grid.at_node["flow__depth"][initial_flow_region] = initial_flow_thickness[initial_flow_region]
-
+    # set initial flow region
+    grid.at_node["flow__depth"][initial_flow_region] = initial_flow_thickness
+    if shallow_region_source is not None:
+        very_shallow_region = (
+            -grid.at_node["topographic__elevation"] < initial_flow_thickness
+        ) & (grid.at_node["topographic__elevation"] < 0.0)
+        grid.at_node["flow__depth"][very_shallow_region] = -grid.at_node[
+            "topographic__elevation"
+        ][very_shallow_region]
 
     grid.at_node["flow__depth"][~initial_flow_region] = 0.0
     for i in range(len(initial_flow_concentration_i)):
@@ -404,113 +428,164 @@ def create_init_flow_region(
         initial_flow_concentration_i
     )
 
-    # set initial velocity
-    azimuth_rad = np.radians(flow_azimuth)
-    initial_vertical_velocity = velocity * np.cos(azimuth_rad)
-    initial_horizontal_velocity = velocity * np.sin(azimuth_rad)
-    grid.at_node["flow__vertical_velocity_at_node"][initial_flow_region] = initial_vertical_velocity
-    grid.at_node["flow__horizontal_velocity_at_node"][initial_flow_region] = initial_horizontal_velocity
-    links_at_true_nodes = grid.links_at_node[initial_flow_region]
-    unique_links_at_true_nodes = np.unique(links_at_true_nodes)
-    grid.at_link["flow__vertical_velocity"][unique_links_at_true_nodes] = initial_vertical_velocity
-    grid.at_link["flow__horizontal_velocity"][unique_links_at_true_nodes] = initial_horizontal_velocity
 
-def rotate_point(point, center, azimuth):
-    angle_radians = np.radians(azimuth)
-    x, y = point
-    cx, cy = center
+def create_init_flow_region_cont(
+    grid,
+    node_y_0,
+    node_y_1,
+    node_x_1,
+    flow_sediment_concentration=0.005,
+    flow_depth=30.0,
+    flow_vertical_velocity=4.0,
+    flow_horizontal_velocity=0.0,
+):
+    """making initial flow region in a grid, assuming continuous type initiation
+    of a turbidity current. Plan-view morphology of a suspended cloud is a rectangle,
 
-    x_rotated = np.cos(angle_radians) * (x - cx) - np.sin(angle_radians) * (y - cy) + cx
-    y_rotated = np.sin(angle_radians) * (x - cx) + np.cos(angle_radians) * (y - cy) + cy
+    Parameters
+    ----------------------
+    grid: RasterModelGrid
+       a landlab grid object
 
-    return x_rotated, y_rotated
+    node_y_0: int
+       uppermost grid of initiation area
 
-def get_rotated_rectangle_corners(center, width, height, azimuth):
-    half_width = width / 2
-    half_height = height / 2
+    node_y_1: int
+       lowermost grid of initiation area
 
-    corner1 = rotate_point((center[0] - half_width, center[1] - half_height), center, azimuth)
-    corner2 = rotate_point((center[0] + half_width, center[1] - half_height), center, azimuth)
-    corner3 = rotate_point((center[0] + half_width, center[1] + half_height), center, azimuth)
-    corner4 = rotate_point((center[0] - half_width, center[1] + half_height), center, azimuth)
+    node_x_1: int
+       rightmost grid of initiation area
 
-    return [corner1, corner2, corner3, corner4]
+    flow_sediment_concentration: float, optional
+       initial flow concentration
 
-def cordiate_to_node(
-    cordiate=[15000, 15000],
-    xlim=None,
-    ylim=None,
-    grid_degree=[0.0121603, -0.0086239],
-    spacing=463,
-    ):
+    flow_depth: float, optional
+       initial flow thickness
 
-    center_node_y = (cordiate[0] - ylim[0]) / grid_degree[1] * spacing
-    center_node_x = (cordiate[1] - xlim[0]) / grid_degree[0] * spacing
-    center_node = [np.round(center_node_x,0), np.round(center_node_y,0)]
+    flow_vertical_velocity; float, optional
+       initial flow velocity in vertical direction
 
-    return center_node
+    flow_horizontal_velocity; float, optional
+       initial flow velocity in horizontal direction
+    """
 
-
-# grid = create_topography_from_geotiff('../bathymetry/KikaiN-25mneg.tif',
-#                                        xlim=[130.1, 130.4],
-#                                        ylim=[28.4, 28.7],
-#                                        spacing=25,
-#                                        filter_size=[5, 5])
-# create_init_flow_region(
-#      grid,
-#      initial_flow_concentration=[0.01,0.02,0.01],#0.01, #[0.01,0.01], #[0.001,0.001,0.001],
-#      initial_flow_thickness=100,            #[m]
-#      initial_region_radius=100,             #半径[m]
-#      initial_region_center=[15000, 15000],  # 1000, 4000 # spacing*グリッド　0,0はxlimとylimの範囲から
-# )
-
-# print(max(grid.at_node["flow__sediment_concentration_total"]+grid.at_node["flow__depth"]))
-# np.savetxt('sample.txt', grid.at_node["flow__sediment_concentration_total"])
-
-def create_folder(dirpath):
-    directory, folder_name = os.path.split(dirpath)
-    if os.path.exists(dirpath):
-        choice = input(f"Existing'{dirpath}'. Do you overwrite? (y/n): ").strip().lower()
-        if choice == 'y':
-            shutil.rmtree(dirpath)
-            os.makedirs(dirpath)
-            print(f"Overwrited '{dirpath}'")
-            f_name = folder_name
-        elif choice == 'n':
-            match = re.match(r"([A-Za-z]+)(\d+)$", folder_name)
-            # print(match)
-            prefix, number = match.groups()
-            next_num = int(number)+1
-            new_folder_name = f"{prefix}{next_num:03d}"
-            os.makedirs(os.path.join(directory, new_folder_name))
-            f_name = new_folder_name
-        else:
-            print("Please input 'y' or 'n'")
+    # check number of grain size classes
+    # (np.ndim() also accepts numpy scalars such as np.float64 and int values)
+    if np.ndim(flow_sediment_concentration) == 0:
+        flow_sediment_concentration_i = np.array([flow_sediment_concentration])
     else:
-        os.makedirs(dirpath)
-        f_name = folder_name
-    return f_name
+        flow_sediment_concentration_i = np.array(flow_sediment_concentration).reshape(
+            len(flow_sediment_concentration), 1
+        )
 
-def load_inlet(input_dir, identifier, inlet_lat):
-    file_path = os.path.join(input_dir, identifier + '.csv')
-    df = pd.read_csv(file_path)
-    y_range = (df['deg'] >= inlet_lat[0]) & (df['deg'] <= inlet_lat[1])
-    C_df = df[y_range]
-    time_columns = [int(float(col)) for col in df.columns if col != 'deg']
-    str_columns = [col for col in df.columns if col != 'deg']
-    inlet_time_steps = np.arange(min(time_columns), max(time_columns)+1, 1)
-    original_time = np.array(time_columns, dtype=float)
-    c_array = C_df[str_columns].values  # shape = (行数, 時間列数)
-    interpolated_array = np.apply_along_axis(
-        lambda row: np.interp(inlet_time_steps, original_time, row),
-        1,  # axis=1 (行ごとに適用)
-        c_array
+    # initialize flow parameters
+    for i in range(len(flow_sediment_concentration_i)):
+        try:
+            grid.add_zeros("flow__sediment_concentration_{}".format(i), at="node")
+        except FieldError:
+            grid.at_node["flow__sediment_concentration_{}".format(i)][:] = 0.0
+        try:
+            grid.add_zeros("bed__sediment_volume_per_unit_area_{}".format(i), at="node")
+        except FieldError:
+            grid.at_node["bed__sediment_volume_per_unit_area_{}".format(i)][:] = 0.0
+
+    try:
+        grid.add_zeros("flow__sediment_concentration_total", at="node")
+    except FieldError:
+        grid.at_node["flow__sediment_concentration_total"][:] = 0.0
+    try:
+        grid.add_zeros("flow__depth", at="node")
+    except FieldError:
+        grid.at_node["flow__depth"][:] = 0.0
+    try:
+        grid.add_zeros("flow__horizontal_velocity_at_node", at="node")
+    except FieldError:
+        grid.at_node["flow__horizontal_velocity_at_node"][:] = 0.0
+    try:
+        grid.add_zeros("flow__vertical_velocity_at_node", at="node")
+    except FieldError:
+        grid.at_node["flow__vertical_velocity_at_node"][:] = 0.0
+    try:
+        grid.add_zeros("flow__horizontal_velocity", at="link")
+    except FieldError:
+        grid.at_link["flow__horizontal_velocity"][:] = 0.0
+    try:
+        grid.add_zeros("flow__vertical_velocity", at="link")
+    except FieldError:
+        grid.at_link["flow__vertical_velocity"][:] = 0.0
+
+    # set inlet region
+    inlet = np.where(
+        (grid.y_of_node > node_y_0)
+        & (grid.y_of_node < node_y_1)
+        & (grid.x_of_node < node_x_1)
     )
-    result_df = pd.DataFrame(interpolated_array, index=C_df.index)
-    return result_df
+    inlet_link = np.where(
+        (grid.midpoint_of_link[:, 1] > node_y_0)
+        & (grid.midpoint_of_link[:, 1] < node_y_1)
+        & (grid.midpoint_of_link[:, 0] < node_x_1)
+    )
 
-def interpolate_area(data, inlet, time_step):
-    original_index = np.arange(len(data))
-    new_index = np.linspace(0, len(data) - 1, len(inlet[0]))
-    ip_data = np.interp(new_index, original_index, data[int(time_step)].values)
-    return ip_data
+    grid.at_node["flow__depth"][inlet] = flow_depth
+    grid.at_node["flow__horizontal_velocity_at_node"][inlet] = flow_horizontal_velocity
+    grid.at_node["flow__vertical_velocity_at_node"][inlet] = -flow_vertical_velocity
+    grid.at_link["flow__horizontal_velocity"][inlet_link] = flow_horizontal_velocity
+    grid.at_link["flow__vertical_velocity"][inlet_link] = -flow_vertical_velocity
+    for i in range(len(flow_sediment_concentration_i)):
+        grid.at_node["flow__sediment_concentration_{}".format(i)][inlet] = (
+            flow_sediment_concentration_i[i]
+        )
+    grid.at_node["flow__sediment_concentration_total"][inlet] = np.sum(
+        flow_sediment_concentration_i
+    )
+
+
+def crop_raster_model_grid(
+    grid: RasterModelGrid,
+    *,
+    xmin=None,
+    xmax=None,
+    ymin=None,
+    ymax=None,
+    copy_link_fields=False,
+) -> RasterModelGrid:
+    """
+    Return a new RasterModelGrid containing only the rectangular subset
+    bounded by (xmin, xmax, ymin, ymax) in the *same* coordinate system
+    as the source grid.
+    """
+
+    x = grid.node_x.reshape(grid.shape)[0]
+    y = grid.node_y.reshape(grid.shape)[:, 0]
+    cols = slice(
+        0 if xmin is None else x.searchsorted(xmin),
+        len(x) if xmax is None else x.searchsorted(xmax, side="right"),
+    )
+    rows = slice(
+        0 if ymin is None else y.searchsorted(ymin),
+        len(y) if ymax is None else y.searchsorted(ymax, side="right"),
+    )
+    shape = (rows.stop - rows.start, cols.stop - cols.start)
+    if min(shape) < 2:
+        raise ValueError("Crop must contain at least two rows and columns of nodes.")
+
+    sub = RasterModelGrid(
+        shape,
+        xy_spacing=(grid.dx, grid.dy),
+        xy_of_lower_left=(x[cols.start], y[rows.start]),
+    )
+    sub._turb2d_raster_crs = getattr(grid, "_turb2d_raster_crs", None)
+    nodes = grid.nodes[rows, cols].ravel()
+    for name in grid.at_node.keys():
+        values = grid.at_node[name]
+        sub.add_field(name, values[nodes], at="node", units=grid.field_units(name, at="node"))
+
+    if copy_link_fields:
+        inside = np.zeros(grid.number_of_nodes, dtype=bool)
+        inside[nodes] = True
+        keep_links = inside[grid.nodes_at_link].all(axis=1)
+    for name in grid.at_link.keys():
+        values = grid.at_link[name]
+        data = values[keep_links] if copy_link_fields else np.zeros(sub.number_of_links, dtype=values.dtype)
+        sub.add_field(name, data, at="link", units=grid.field_units(name, at="link"))
+    return sub
